@@ -127,7 +127,7 @@ pub fn check_datatest(path: &str, spec_roots: &[String], opts: &Options) -> File
     let start = Instant::now();
     let mut reports = Vec::new();
     let error = match session::load_datatest(path, spec_roots) {
-        Ok((prog, commands)) => {
+        Ok((prog, commands, _env)) => {
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 session::run(commands, Some(prog), spec_roots, true, None, |prog, fd| {
                     reports.push(check_function(prog, fd, None, opts));
@@ -154,7 +154,7 @@ pub fn mutate_datatest(
     per_function: usize,
     mut emit: impl FnMut(mutate::Outcome),
 ) -> Result<(), String> {
-    let (prog, commands) = session::load_datatest(path, spec_roots)?;
+    let (prog, commands, _env) = session::load_datatest(path, spec_roots)?;
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         session::drive(commands, Some(prog), spec_roots, |prog, fd| {
             for o in mutate::mutate_function(prog, fd, opts, per_function) {

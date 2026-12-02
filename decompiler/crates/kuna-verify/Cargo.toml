@@ -34,3 +34,7 @@ path = "src/bin/kuna-verify.rs"
 [[test]]
 name = "integration"
 path = "tests/integration.rs"
+
+[[test]]
+name = "datatest_isolation"
+path = "tests/datatest_isolation.rs"

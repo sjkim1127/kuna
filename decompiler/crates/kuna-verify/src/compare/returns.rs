@@ -153,7 +153,7 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let specs = vec![root.join("specs").to_string_lossy().into_owned()];
         let path = root.join("tests/datatests/retstruct.xml");
-        let (prog, _) = crate::session::load_datatest(&path.to_string_lossy(), &specs).unwrap();
+        let (prog, _, _load_env) = crate::session::load_datatest(&path.to_string_lossy(), &specs).unwrap();
         let env = crate::state::Env::new(&prog, 0).unwrap();
         let st0 = prog.arch().translate().get_register_data("ST0").unwrap();
         let claim = Claim {

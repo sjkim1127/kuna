@@ -63,12 +63,12 @@ fn probe(src: &Source, roots: &[String], decompile: usize, mode: Mode, opts: &Op
     let mut cap = Cap { decompile, mode, result: None };
     let mut seen = 0usize;
     let mut report = None;
-    let (commands, conf) = match src {
+    let (commands, conf, _env) = match src {
         Source::Datatest(path) => {
-            let (prog, commands) = session::load_datatest(path, roots)?;
-            (commands, Some(prog))
+            let (prog, commands, env) = session::load_datatest(path, roots)?;
+            (commands, Some(prog), Some(env))
         }
-        Source::Binary { path, functions, options, .. } => (session::binary_script(path, functions, options), None),
+        Source::Binary { path, functions, options, .. } => (session::binary_script(path, functions, options), None, None),
     };
     let source = match src {
         Source::Binary { contract, .. } => *contract,

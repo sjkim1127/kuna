@@ -121,3 +121,9 @@ entry that no longer applies can be removed.
   the suspect went away, and the test failed only on CI's merge with main. Pin a check
   on a cut kuna makes by design (a recovered `int` forwarded in the low half of `RDI`),
   and run the suite on a merge with main before pushing.
+- 2026-12-02 · Claude Opus 5.5 · PR #1830
+  Took `corpus --jobs 1` and `--jobs N` as the same run. `option` exports a load-time
+  value (`ppc32picimports abi`) to the process environment, and in one process it reached
+  the next file's first `load file`: `kuna-ppc32picimports-runtime`'s first `check`
+  agreed after the abi test and was `UNKNOWN` alone. `load_datatest` now hands back a
+  `LoadEnv` that puts the environment back; hold it until the script has run.
