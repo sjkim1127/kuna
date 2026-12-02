@@ -100,3 +100,9 @@ entry that no longer applies can be removed.
   pointer (Go, `kuna-gobounds`), and refusing those broke pinned verdicts. Do not "fix"
   the runs this leaves by stubbing every indirect call to a non-entry: that also stubs
   real pointers the image holds and import slots (README §9).
+- 2026-12-02 · Claude Opus 5.5 · PR #1830
+  Took `corpus --jobs 1` and `--jobs N` as the same run. `option` exports a load-time
+  value (`ppc32picimports abi`) to the process environment, and in one process it reached
+  the next file's first `load file`: `kuna-ppc32picimports-runtime`'s first `check`
+  agreed after the abi test and was `UNKNOWN` alone. `load_datatest` now hands back a
+  `LoadEnv` that puts the environment back; hold it until the script has run.

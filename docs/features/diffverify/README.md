@@ -146,7 +146,9 @@ common: [--runs N (256)] [--seed S] [--budget OPS (200000)] [--concolic QUERIES 
   fails the run.
 - **`corpus`** checks every decompile a datatest script makes, under the options that
   script sets, one worker process per file. A worker still running after `--file-seconds`
-  is killed and its file reported as an error.
+  is killed and its file reported as an error. With `--jobs 1` every file runs in one
+  process, so each datatest puts back the load-option environment its `option` commands
+  wrote; the next file loads as it would in a process of its own.
 - **`localize`** names candidate rule applications after which a function starts to
   differ, by holding rules back one at a time (`c3-results.md`), under the same
   `--contract` as `check`. For each rule it bisects the number of applications allowed:

@@ -12,6 +12,7 @@ use kuna_console::ifaceterm::ConsoleCommands;
 use kuna_console::interface::{quote_filename, IfaceStatus};
 use kuna_console::kuna_console::register_kuna_commands;
 use kuna_decomp::funcdata::Funcdata;
+use kuna_decomp::kuna_loadoptions::EnvSnapshot;
 
 fn dcp(console: &IfaceStatus) -> Option<&IfaceDecompData> {
     console
@@ -247,8 +248,23 @@ pub fn binary_script(path: &str, functions: &[String], options: &[(String, Strin
     lines
 }
 
-/// A datatest's program and script.
-pub fn load_datatest(path: &str, spec_roots: &[String]) -> Result<(ConsoleProgram, Vec<String>), String> {
+/// The load-option environment as a datatest found it, put back on drop. An
+/// `option` command exports its load-time value to the process environment for
+/// a later `load file` of its own script; without this the next datatest run in
+/// the same process loads under it, and its verdicts depend on what ran before.
+#[must_use = "the environment is put back when this drops"]
+pub struct LoadEnv(EnvSnapshot);
+
+impl Drop for LoadEnv {
+    fn drop(&mut self) {
+        self.0.restore();
+    }
+}
+
+/// A datatest's program and script, and the environment to put back once the
+/// script has run: hold the [`LoadEnv`] until then.
+pub fn load_datatest(path: &str, spec_roots: &[String]) -> Result<(ConsoleProgram, Vec<String>, LoadEnv), String> {
+    let env = LoadEnv(EnvSnapshot::capture());
     let mut store = DocumentStorage::new();
     let doc = store.open_document(path).map_err(|e| e.explain().to_string())?;
     let root = doc.get_root().clone();
@@ -284,5 +300,5 @@ pub fn load_datatest(path: &str, spec_roots: &[String]) -> Result<(ConsoleProgra
         }
     }
     let prog = prog.ok_or_else(|| format!("{path}: no <binaryimage>"))?;
-    Ok((prog, commands))
+    Ok((prog, commands, env))
 }
