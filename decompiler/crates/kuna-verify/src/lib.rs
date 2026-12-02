@@ -15,10 +15,12 @@ pub mod abi;
 pub mod compare;
 pub mod graph;
 pub mod machine;
+pub mod oracle;
 pub mod report;
 pub mod semantics;
 pub mod session;
 pub mod state;
+pub mod symbolic;
 pub mod tools;
 
 pub use abi::{calls, contract, divergence};
@@ -26,7 +28,7 @@ pub use compare::check;
 pub use graph::program;
 pub use report::baseline;
 pub use semantics::{storage, value, x87};
-pub use tools::{concolic, localize, mutate, step};
+pub use tools::{abi_model, concolic, localize, mutate, step};
 
 use std::time::{Duration, Instant};
 

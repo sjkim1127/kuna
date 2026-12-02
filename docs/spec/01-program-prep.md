@@ -2202,16 +2202,20 @@ funcsym stream:
   is named at both entries.
   GNU ld writes the TOC form without `addis` whenever the slot is within 32 KiB
   of the TOC, which is every stub of most libraries; lld writes the `addis` form.
-  An image without a `.got` has only pc-relative stubs. A stub is named only
+  Without a `.got`, the loader can resolve only pc-relative stubs. A stub is named only
   when its slot carries an `R_PPC64_JMP_SLOT` relocation, since a GOT entry
   holding a function's address loads with the same instructions, and never at
   or inside a defined function of either symbol table (lld's local `__plt_*`
   stub symbols aside): GCC writes the `pld` sequence itself for a Power10
   `-fno-plt` sibling call, and naming that function after its callee would
-  replace its own name. Every stub is named, so an import that several stub
-  groups call carries its name at each. The TOC forms assume one TOC; a later
-  TOC group of a multi-TOC image computes its slots from the first and
-  normally names nothing. ELFv1 function descriptors resolve separately.
+  replace its own name. Multiple stubs can carry the same import name.
+  For an r2-relative stub, the loader requires a readable, terminated
+  `PT_DYNAMIC` table with `PPC64_OPT_MULTI_TOC` clear in `DT_PPC64_OPT`
+  (or the tag absent). When the linker sets this bit, the caller's TOC
+  can differ from the first group's. Using the first TOC may reach another
+  import's valid jump slot, so the loader leaves r2-relative stubs unnamed.
+  PC-relative and Power10 `pld` stubs still identify their slots directly.
+  ELFv1 function descriptors resolve separately.
   Two ABIs need special handling: PowerPC (ELFv2 `.plt` is a NOBITS data table, not
   decodable code; PPC32 uses its own secure-PLT stub shape), and **MIPS**, which
   has no PLT and no jump-slot relocations at all — its resolver walks the
@@ -3632,7 +3636,13 @@ moves.
   constants — this typing, plus the read-only markup, is what turns `puts(0x400915)`
   into `puts("Username: ")`. LOSS: the built-in table is not a header archive, so
   it covers only the names it lists; every other libc callee leaves its caller's
-  argument an inferred integer. The compatible name-keyed prototype stream is
+  argument an inferred integer. The table also lists the C++ allocation
+  operators by their Itanium names (`_Znwm`, `_Znam`, `_ZdlPv`, `_ZdlPvm`,
+  `_ZdaPv`, their `nothrow_t` and `align_val_t` forms, and the `j` and `y`
+  spellings where `size_t` is `unsigned int` or MinGW-w64's `unsigned long
+  long`): mangling encodes no return type and `cppsig` refuses operator names,
+  so without the entries an imported `operator delete[]` lost its pointer. On an
+  i386 PE they are also declared `__cdecl` (below). The compatible name-keyed prototype stream is
   retained for ordinary symbols. For an imported table name the pass additionally
   emits the same signature at every concrete address the format resolver reports.
   This is required on PE, where the IAT slot and its `FF 25` veneer are separate
@@ -4288,8 +4298,15 @@ moves.
   model, whose stated `extrapop` of 4 leaves nothing for the declared-callee
   stack contract (chapter 04) to resolve. The DLL is the evidence, not the name: the BSD socket
   spellings the libc tables carry are `__stdcall` WinSock exports and keep the
-  default. Only where the default model's `extrapop` is unknown and the spec
-  registers a `__cdecl` model of its own, so x86-64 and every ELF are untouched.
+  default. The one exception is the C++ allocation operators: their Itanium name
+  is itself the evidence, since GCC and Clang compile a free function
+  `__cdecl` by default on 32-bit x86, so the pass reports each operator name the image
+  imports or defines whichever DLL exports it (MinGW's `libstdc++-6.dll`, or the
+  image itself when it links libstdc++ statically). Read as `__stdcall`, a locked
+  `operator new[](size_t)` popped its own argument and moved every later
+  `[esp+k]` in a GCC fixed frame by 4. Only where the default model's `extrapop`
+  is unknown and the spec registers a `__cdecl` model of its own, so x86-64 and
+  every ELF are untouched.
 - **(kuna) Declared names** (`declaredlibcproto`,
   `decompiler/crates/kuna-analysis/src/analyzers/protos/mod.rs (declared_libc_prototype)`,
   consulted from `decompiler/crates/kuna-console/src/engine.rs (ConsoleProgram::declare_function)`):
@@ -11237,6 +11254,54 @@ prototype model lists as unaffected, and the fold keeps only those values
 across the call. Stepping back over an instruction that does not fall through
 (a `jmp`, a `ret`) leaves the block, so the slice stops there.
 
+*Past the straight run* (`decompiler/crates/kuna-analysis/src/listing/kuna_switchflow.rs`,
+always on in the reference walk). Three shapes x86-64 compilers emit for an
+ordinary `switch` put the base or the range check where the straight step back
+never reaches, and each lost the whole switch: `kuna xrefs --to` a function only
+a case body calls answered `count: 0`, with nothing in `coverage`. clang and MSVC
+hoist the base above a loop and dispatch after an `if/else` whose taken arm is
+laid out after the other arm's `jmp`; MSVC keeps one `LEA RDI,[__ImageBase]` for
+two switches and dispatches the second after the first one's case bodies end in
+`jmp`; and `if (op < 8) { ...; switch (op) }` puts the check forty instructions
+up. The walk now records, for each address, the decoded branches that enter it:
+a conditional branch's taken side, a `jmp`, a switch case. Where the slice steps
+back to the head of a block that no decoded instruction falls into, and exactly
+one decoded branch enters that head, the slice goes on from that branch. It does
+so only when the instructions it has gathered read no table as they are and
+would read one if every register they still want held a constant. The base is
+then the one thing missing, so a jump through a pointer or a virtual call is
+followed no further than before, and a dispatch the straight slice already reads
+is read the same. A function entry is never crossed. A read that crossed is held
+to a stricter range check than the near window's. The check must compare the
+register the table is indexed by, followed up from the table-address sum through
+copies, extensions and scaling by a constant, and past a call only in a register
+the calling convention preserves; no decoded branch may enter the run
+between the check and the jump; the branch-into-the-block form is not used; and
+the count is exact. The condition is evaluated a third time, with the selector
+equal to the constant (a `<` false, a `<=` true, the equality flag set), so `ja`
+after `cmp $c` admits `c + 1` cases and `jae` admits `c`. Without such a check
+only a mask bounds the table. The same rule admits a check past the sixteen
+instructions, up to 128 above the jump in one straight run, which is where clang
+leaves `if (op < 8)`'s and where AArch64 `va_start` code puts the `cmp` of a
+variadic function's `switch`, nine stores above its `b.hi`. MSVC copies the
+selector before such a check and indexes the table by the copy (`mov r10d,ecx;
+cmp ecx,8; jae default; ...; mov ecx,[rdx+r10*4+rvas]`), so a copy made in the
+straight run just above the comparison, with neither register written in
+between, counts as the selector. A check inside the near window is read as
+before, the nearest one counted with the comparison's constant in range.
+
+Over 831 binaries (decbench x86-64, ARM and i386 PE at three optimization
+levels, MSVC and MinGW x64 PEs, Rust, AArch64 and system libraries up to
+libavcodec) the reference walk reads 154 more switches in 33 binaries and no
+switch fewer; nothing changes at `-O0`, on 32-bit ARM or on i386. Each new table's count is its range check's or its mask's, every
+entry of it was read, and where `kuna decompile` renders the switch its case
+values agree with that count. One reference is lost: in cargo a case body now jumps back above a `call
+*%rbp`, so the load of `%rbp` it follows is a join and the call through it is no
+longer filed, which is the carried-value rule above. gcc's `-fipa-ra` keeps a
+hoisted base in a caller-saved register across calls whose bodies it has seen,
+which the calling-convention model does not admit; `kuna decompile` does not read
+those tables either.
+
 *Order.* The walk is breadth-first, and a `.cold` fragment that sorts ahead of
 its parent jumps back into the parent's loop, so a dispatch can be decoded
 before the code that falls into it. A read that stopped because no decoded
@@ -11267,6 +11332,60 @@ from `char *(char *,int *)` to `unsigned long(unsigned long,unsigned long)`,
 `execute_command`'s `struct_69 *` to `unsigned long`), as do dash's
 `subevalvar` and `evaltreenr` and coreutils `numfmt`'s `main`. With `protoorder
 off` those functions come out the same with the option on and off.
+
+*What is left unread* (`decompiler/crates/kuna-analysis/src/listing/kuna_unreadtable.rs`,
+always on in the reference walk, read-only). A table the reader cannot bound
+leaves its case bodies undecoded, and an answer that is missing what they
+reference used to look like any other answer. Each computed jump on a register
+that no read turned into a switch or a call table by the time the walk ends is
+kept with its p-code, and classified only when a query asks
+(`XrefIndex::unread_tables`), in the mode the walk decoded it in. The straight
+run above the jump is stepped back over as the table reader's slice is, but
+every operation the target is computed from is followed (a mask, a rotate's
+halves, any scaling: MIPS's `jr` and ARM's `bx` clear the ISA bit of their
+target, Thumb's `orr r2, r2, #1` sets it, and PowerPC's `slwi` is a rotate under
+a mask), only those operations are kept, and what they compute from constants
+is written as a constant. An instruction whose p-code branches within itself
+(x86's `bsf` loop, a `cmov` skip) is no straight-line function of what it
+reads, so what it writes counts as read from above: `bsf` starts its count at
+zero, and taken straight, every index it produced would fold to the first case.
+The step back stops 64 instructions up, at the function's entry, or after 32
+instructions that compute nothing it wants (3 once it holds a load: MIPS
+schedules a table's load well above its `jr`, while a pointer fetch is settled
+at once), and as soon as it holds a load once the frame is popped (a positive
+constant added to the stack pointer): a pointer table read after the epilogue
+is a tail call's, and an entry added back to its base needs nothing further up.
+A slice that neither scales a value, reads a narrow entry, nor adds a loaded
+value to another reads no table and is settled there. The kept operations are
+then folded with the table reader's own lattice, with no cap on the values
+carried, once per choice of the value left unknown as the index: everything
+read from above the run, one register read from above, or what one read of
+memory yields. Every other register read from above, and every other read of a
+fixed address, is a stand-in base no image maps, so a base hoisted out of
+reach, loaded from the GOT (MIPS and PowerPC PIC) or spilled to the stack
+counts as a base. Addresses wrap at the pointer width, so Thumb's `tbb [pc, ip]`
+after `add.w ip, r1, #-1` reads its table at `pc`. The jump indexes a table
+when a fold reaches a case address: a delta or compact-table entry added back
+to its base, or an entry added to its own address (glibc's AArch64 `memcpy`); a
+table at a constant address must be read at an index scaled by the entry's
+width (a byte entry unscaled), which MIPS PIC's local tail call `lw t9,
+%got(page)(gp); addiu t9, t9, %lo(f); jr t9` is not. A pointer read at an index
+scaled by the pointer width counts only where it cannot be a structure's array
+of function pointers called in tail position: before the frame is popped, and
+either at a constant address whose first two entries, read out of any section
+with file content (a computed goto's labels in `.data.rel.ro`), land in the
+jump's executable section and are not all function entries the walk knows (the
+walk's own call-table rule; perl's `PL_check[type](op)`, glibc's
+`svcauthsw[flavor]`), or indexed off a register read from above a run that
+stops short of the function's entry (gcc `-fipa-ra`'s base in MIPS `t0`; at the
+entry that register is an argument, `o->fn[i](x)`). A jump through a pointer
+reads at an unscaled offset from an unknown and is no table: a structure field,
+a vtable slot, a PLT stub's `ldr x17, [x16, #off]`, MIPS PIC's `lw t9,
+%call16(f)(gp)`, i386's `jmp *0xc(%ebx)`. A returned function pointer reads
+nothing, a forwarding veneer branches on memory, and a return is no computed
+jump. `kuna xrefs` reports these jumps in `coverage.unread_tables` and
+`coverage.notes`: for `--from` the function that dispatches from one or the
+jump itself, and for a `--to` that finds nothing.
 
 (kuna) Both reads stop at the engine's own jump-table ceiling,
 `Architecture::max_jumptable_size` — 1024 unless `option jumptablemax <n>` raises

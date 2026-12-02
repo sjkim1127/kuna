@@ -5,6 +5,7 @@
 //! kuna-verify corpus <test.xml|dir>...  [--jobs N] [--file-seconds S] [--baseline FILE] [--save-baseline FILE]
 //! kuna-verify localize <test.xml|binary> <function> [--pass N] [--contract FILE.c] [--option NAME VALUE]...
 //! kuna-verify step <binary> --regs R,R.. [--flags F,F..] [--states N] [--per-form N] [--limit N] [--canonical]
+//! kuna-verify abi-model <binary> <function>... [--decl "C DECLARATION"]... [--option NAME VALUE]...
 //! common: [--runs N] [--seed S] [--budget OPS] [--concolic QUERIES] [--json] [--sleighpath DIR]
 //! ```
 //!
@@ -33,17 +34,25 @@ use std::time::Instant;
 use kuna_verify::{baseline, check_binary_each, check_datatest, localize, session, Options, Report, Row, Verdict};
 use serde_json::{json, Value};
 
+mod proof;
+
 const USAGE: &str = "usage:
   kuna-verify check <binary> <function|0xaddr>... | --all  [--jobs N] [--fn-seconds S] [--contract FILE.c] [--option NAME VALUE]...
   kuna-verify corpus <test.xml|dir>...  [--jobs N] [--file-seconds S] [--baseline FILE] [--save-baseline FILE]
   kuna-verify localize <test.xml|binary> <function> [--pass N] [--contract FILE.c] [--option NAME VALUE]...
   kuna-verify step <binary> --regs R,R.. [--flags F,F..] [--states N] [--per-form N] [--limit N] [--canonical]
+  kuna-verify oracle-case <x86-64-elf> <function|0xaddr> [--input-reg NAME HEX]... [--external-entry ADDR ARITY]... [--seed S] [--budget OPS] [--sleighpath DIR]
+  kuna-verify prove <x86-64-elf> <function|0xaddr> (--stop-at ADDR | --whole-function) --return REG:BYTES
+    [--loop-bound N | --induct] [--input REG]... [--bind REG HEX]... [--range REG LOW HIGH]... [--memory ADDRESS:BYTES]... [--timeout-ms N] [--sleighpath DIR]
+  kuna-verify rv64-terms <rv64-elf> <function|0xaddr> [--sleighpath DIR]
   kuna-verify mutate <test.xml|dir>... | <binary> <function|0xaddr>... | --all  [--per-function N (6)] [--jobs N] [--file-seconds S]
+  kuna-verify abi-model <binary> <function>... [--decl \"C DECLARATION\"]... [--option NAME VALUE]... [--sleighpath DIR]
 options: --runs N (256)  --seed S  --budget OPS (200000)  --concolic QUERIES (0)  --call-reruns N (4)  --json  --trace  --sleighpath DIR";
 
 struct Args {
     positional: Vec<String>,
     contract: Option<String>,
+    decls: Vec<String>,
     options: Vec<(String, String)>,
     opts: Options,
     sleighpath: Option<String>,
@@ -60,6 +69,10 @@ struct Args {
     save_baseline: Option<String>,
     pass: Option<usize>,
     regs: Vec<String>,
+    input_regs: Vec<(String, String)>,
+    external_entries: BTreeMap<u64, u8>,
+    opcode_mutant: Option<usize>,
+    initial_memory: BTreeMap<u64, u8>,
     flags: Vec<String>,
     canonical: bool,
     states: u32,
@@ -73,6 +86,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     let mut a = Args {
         positional: Vec::new(),
         contract: None,
+        decls: Vec::new(),
         options: Vec::new(),
         opts: Options::default(),
         sleighpath: None,
@@ -87,6 +101,10 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         save_baseline: None,
         pass: None,
         regs: Vec::new(),
+        input_regs: Vec::new(),
+        external_entries: BTreeMap::new(),
+        opcode_mutant: None,
+        initial_memory: BTreeMap::new(),
         flags: Vec::new(),
         canonical: false,
         states: 4,
@@ -105,6 +123,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--decl" => a.decls.push(it.next().ok_or("--decl needs a C declaration")?.clone()),
             "--contract" => a.contract = Some(it.next().ok_or("--contract needs a file")?.clone()),
             "--option" => {
                 let n = it.next().ok_or("--option needs NAME VALUE")?;
@@ -152,6 +171,32 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 let v: Vec<String> = it.next().ok_or(format!("{arg} needs names"))?.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
                 if arg == "--regs" { a.regs = v } else { a.flags = v }
             }
+            "--input-reg" => {
+                let name = it.next().ok_or("--input-reg needs NAME HEX")?;
+                let value = it.next().ok_or("--input-reg needs NAME HEX")?;
+                a.input_regs.push((name.clone(), value.clone()));
+            }
+            "--external-entry" => {
+                let address = num(it.next(), "--external-entry ADDR")?;
+                let arity = num(it.next(), "--external-entry ARITY")?;
+                let arity = u8::try_from(arity).ok().filter(|&n| n <= 6)
+                    .ok_or("--external-entry arity must be between 0 and 6")?;
+                if a.external_entries.insert(address, arity).is_some() {
+                    return Err(format!("external entry {address:#x} specified twice"));
+                }
+            }
+            "--opcode-mutant" => {
+                let op = num(it.next(), "--opcode-mutant")?;
+                a.opcode_mutant = Some(usize::try_from(op).map_err(|_| "--opcode-mutant is too large")?);
+            }
+            "--memory-byte" => {
+                let addr = num(it.next(), "--memory-byte address")?;
+                let value = u8::try_from(num(it.next(), "--memory-byte value")?)
+                    .map_err(|_| "--memory-byte expects a value from 0 to 255")?;
+                if a.initial_memory.insert(addr, value).is_some() {
+                    return Err(format!("initial memory byte {addr:#x} specified twice"));
+                }
+            }
             "--states" => a.states = num(it.next(), "--states")?.max(1) as u32,
             "--canonical" => a.canonical = true,
             "--per-form" => a.per_form = num(it.next(), "--per-form")?.max(1) as usize,
@@ -187,11 +232,38 @@ fn spec_roots(sleighpath: Option<&str>) -> Vec<String> {
             }
         }
     }
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../specs");
-    if let Ok(p) = repo.canonicalize() {
-        roots.push(p.to_string_lossy().into_owned());
+    for dir in spec_search_dirs() {
+        let p = dir.to_string_lossy().into_owned();
+        if dir.join("Ghidra").join("Processors").is_dir() && !roots.contains(&p) {
+            roots.push(p);
+        }
     }
     roots
+}
+
+/// Where specs are looked for, as `kuna` looks: the checkout's `specs/` when
+/// this binary runs from its `decompiler/target/`, then `specs/` beside the
+/// binary, beside its directory, and in the current directory. Never the
+/// directory it was built in.
+fn spec_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()) {
+        let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+        let target = dir.ancestors().find(|d| {
+            d.file_name().is_some_and(|n| n == "target") && d.parent().and_then(Path::file_name).is_some_and(|n| n == "decompiler")
+        });
+        if let Some(root) = target.and_then(Path::parent).and_then(Path::parent) {
+            dirs.push(root.join("specs"));
+        }
+        dirs.push(dir.join("specs"));
+        if let Some(parent) = dir.parent() {
+            dirs.push(parent.join("specs"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("specs"));
+    }
+    dirs
 }
 
 fn run_check(a: &Args) -> Result<ExitCode, String> {
@@ -213,6 +285,9 @@ fn run_check(a: &Args) -> Result<ExitCode, String> {
     } else {
         (named.to_vec(), named.chunks(CHUNK).map(<[String]>::to_vec).collect())
     };
+    if functions.is_empty() && a.all {
+        return cannot("no functions found to check".to_string());
+    }
     if functions.is_empty() {
         return Err(USAGE.to_string());
     }
@@ -804,7 +879,19 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
+    if matches!(cmd.as_str(), "prove" | "rv64-terms") {
+        let result = if cmd == "prove" { proof::run(rest) } else { proof::rv64_terms(rest) };
+        return match result {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("kuna-verify: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let result = parse(rest).and_then(|a| match cmd.as_str() {
+        cmd if cmd != "oracle-case" && (!a.input_regs.is_empty() || !a.external_entries.is_empty() || a.opcode_mutant.is_some() || !a.initial_memory.is_empty()) =>
+            Err("--input-reg, --external-entry, --opcode-mutant and --memory-byte are for oracle-case".into()),
         "check" => run_check(&a),
         "corpus" => run_corpus(&a),
         "shard" => run_shard(&a),
@@ -812,6 +899,8 @@ fn main() -> ExitCode {
         "step" => run_step(&a),
         "localize" => run_localize(&a),
         "mutate" => run_mutate(&a),
+        "oracle-case" => run_oracle_case(&a),
+        "abi-model" => run_abi_model(&a),
         _ => Err(USAGE.to_string()),
     });
     match result {
@@ -821,6 +910,37 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `abi-model`: kuna's placement of one function's declared prototype, as JSON.
+fn run_abi_model(a: &Args) -> Result<ExitCode, String> {
+    let [binary, functions @ ..] = a.positional.as_slice() else {
+        return Err(USAGE.to_string());
+    };
+    if functions.is_empty() {
+        return Err(USAGE.to_string());
+    }
+    let roots = spec_roots(a.sleighpath.as_deref());
+    for v in kuna_verify::abi_model::describe(binary, functions, &a.decls, &a.options, &roots)? {
+        println!("{v}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_oracle_case(a: &Args) -> Result<ExitCode, String> {
+    let [path, function] = a.positional.as_slice() else {
+        return Err("oracle-case needs an ELF and a function".into());
+    };
+    let roots = spec_roots(a.sleighpath.as_deref());
+    let config = kuna_verify::oracle::RunConfig {
+        seed: a.opts.seed, budget: a.opts.budget, input_regs: &a.input_regs,
+        external_entries: &a.external_entries,
+        opcode_mutant: a.opcode_mutant,
+        memory: &a.initial_memory,
+    };
+    let case = kuna_verify::oracle::capture(path, function, &a.options, &roots, config)?;
+    println!("{case}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn mutant_json(o: &kuna_verify::mutate::Outcome) -> Value {

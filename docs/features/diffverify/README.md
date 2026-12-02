@@ -22,6 +22,12 @@ $K corpus tests/datatests tests/stages   # every function the test corpus decomp
 make verify-corpus                       # the same against docs/baseline-verify.json
 ```
 
+The optional [function oracle](function-oracle.md) runs the same explicit
+x86-64 case in Unicorn, raw p-code and the final IR. Its observations are
+available separately from the Tier C verdicts.
+The [translation validator](translation-validation.md) checks scoped integer
+equivalence with Z3 and produces concrete inputs for model differences.
+
 A difference looks like this (#794's fixture, with the option that brings the bug back):
 
 ```
@@ -36,7 +42,14 @@ ins16  DIFFERS  (run 1 of 256)
 
 - **Checked:** the final `Funcdata`, after every rule and action, against the function's
   own SLEIGH p-code. Calls are compared one by one: where they are made from, their
-  target, their arguments, and the memory a callee could read at that moment. At the end,
+  target, their arguments, and the memory a callee could read at that moment. An
+  argument is compared at the width kuna passes it. When kuna passes only part of an
+  argument register to a stub callee with a recovered prototype, and the machine's
+  register holds more than that part zero- or sign-extended, the run names the dropped
+  bytes as a suspect (`kuna passes 4 bytes of x0, whose other bytes the machine sets`):
+  a stub never reads them, so no comparison would see a pointer kuna cut to `(int4)p`.
+  It is a lead only: an agreeing run still agrees, and unlike a prototype suspect it does
+  not turn a run that differs into `UNKNOWN`, since kuna's cut can be why it differs. At the end,
   the memory written outside the frame and the return value are compared. The return
   value is compared under the calling convention, and under the real return type when a
   C prototype is given (`--contract FILE.c`). A `_Bool` contract compares zero or
@@ -54,7 +67,9 @@ ins16  DIFFERS  (run 1 of 256)
 - **Shared semantics.** Both sides use the same p-code op semantics (`value.rs`). A wrong
   op semantic, or a wrong SLEIGH spec, is the same on both sides and invisible here. Tier
   L checks the spec and the op semantics against Unicorn, one instruction at a time
-  (`tier-l-results.md`).
+  (`tier-l-results.md`). The calling-convention models (`.cspec`) are shared the same
+  way: where arguments and return values live, what a call preserves and what it pops.
+  `cspec_check.py` checks those against clang's code for six targets (`cspec-check.md`).
 - **What the machine side takes from kuna.** It runs the machine code, but it still has to
   know where each call's arguments live and whether a call returns. It does not take
   kuna's word that a call does not return. It stops there only on evidence of its own:
@@ -77,10 +92,15 @@ ins16  DIFFERS  (run 1 of 256)
   the machine puts back only the registers the convention's model lists as
   `unaffected` (on x86-64: RBX, RBP, R12-R15), not every register kuna's prototype does
   not list as killed: the x86-64 cspec names only RAX, RDX and XMM0 killed, so the
-  argument and scratch registers keep what the callee left, as on the hardware. When a
+  argument and scratch registers keep what the callee left, as on the hardware. The
+  link register and the program counter are left out even where the cspec lists them
+  (ARM does): the call writes the one and the return the other. When a
   callee at a function entry changes an `unaffected` register, the run is repeated with
   the change kept; if that changes what the run does, it is `UNKNOWN(abi-violation)`,
-  otherwise the change is a suspect line.
+  otherwise the change is a suspect line. A callee returns when it jumps to its call's
+  continuation, by a `RETURN` or an indirect branch (ARM's `ldr pc, [sp], #8`,
+  x86's `pop rcx; jmp rcx`); the machine does not run the caller's code on as part
+  of the callee.
 - **Stack arguments on x86-32 `cdecl`.** For a recovered prototype, the checker
   tracks the mapped stack argument bytes a concrete callee reads before overwriting
   them. If kuna passes different values there, the checker reruns the machine with
@@ -97,8 +117,8 @@ ins16  DIFFERS  (run 1 of 256)
 |---|---|
 | `AGREES(n)` | `n` runs agreed. Runs that trapped on both sides, or ran past `--budget` ops on both sides, are not counted, and the report says how many. A run past the budget on one side only makes the function `UNKNOWN(budget)`: one side may loop where the other does not. |
 | `DIFFERS` | one run gave a difference. The report says which run and what differed. |
-| `DIVERGES(id)` | the difference is one kuna makes on purpose, a declared divergence (`src/abi/divergence.rs`): `switchrunon-cut-row`, `synthesized-call`, `gowritebarrier`, `panic-check`, `ptrauth-trap`, `copy-overlap`, `divide-by-zero`, `nan-quieting`, `syscall-result`. Each one names the option that makes the trade, and the pattern the difference has to match. Any other difference under the same option is still `DIFFERS`. A declared call cuts the call trace at its site. An overlapping copy cuts the run at that instruction after comparing the earlier calls, system calls and memory, and the source, destination, byte count and direction of the copy. Unavailable machine operands or doubt about a callee's recovered prototype before the copy give `UNKNOWN`. |
-| `UNKNOWN(reason)` | the check could not decide. `budget`: a side ran past `--budget` ops. `unsupported-op`: an op or user op the model does not run, or a system call whose registers kuna passes with a gap (§9). `trap`: only one side trapped, or both trapped in every run. `harness`: the model failed. `no switch row`: a switch value no row of kuna's table takes. `prototype-suspect`: the difference rests on a callee prototype kuna recovered and may have wrong. `uninitialized-local`: kuna's result depends on a local nothing assigned. `guessed-callee`: a callee whose effect the model had to guess. `noreturn-unverified`: every run ended at a call only kuna says does not return (§2). `call-reruns`: every run had more calls whose callee reads an argument kuna passes otherwise than `--call-reruns` lets the machine rerun with kuna's value. `assumed-domain`: it agrees only while a parameter kuna's recovered prototype types `bool` holds 0 or 1 (§5). `abi-violation`: a callee run for real changed a register the calling convention says it preserves, and the run depends on that change (§2). `timeout`: no verdict within `--fn-seconds`. |
+| `DIVERGES(id)` | the difference is one kuna makes on purpose, a declared divergence (`src/abi/divergence.rs`): `switchrunon-cut-row`, `synthesized-call`, `gowritebarrier`, `panic-check`, `ptrauth-trap`, `copy-overlap`, `divide-by-zero`, `nan-quieting`, `syscall-result`. Each one names the option that makes the trade, and the pattern the difference has to match. Any other difference under the same option is still `DIFFERS`. A declared call cuts the call trace at its site. An overlapping copy cuts the run at that instruction after comparing the earlier calls, system calls and memory, and the source, destination, byte count and direction of the copy. Unavailable machine operands, pending argument reruns or doubt about a callee's recovered prototype before the copy give `UNKNOWN`. |
+| `UNKNOWN(reason)` | the check could not decide. `budget`: a side ran past `--budget` ops. `unsupported-op`: an op or user op the model does not run, or a system call whose registers kuna passes with a gap (§9). `trap`: only one side trapped, or both trapped in every run. `harness`: the model failed. `no switch row`: a switch value no row of kuna's table takes. `prototype-suspect`: the difference rests on a callee prototype kuna recovered and may have wrong. `uninitialized-local`: kuna's result depends on a local nothing assigned. `guessed-callee`: a callee whose effect the model had to guess. `noreturn-unverified`: every run ended at a call only kuna says does not return (§2). `call-reruns`: the replay limit left unchecked arguments before an overlapping copy or on every run. `callee-replay`: a callee could not be rerun concretely with kuna's arguments, or the resulting return value could not be compared. `assumed-domain`: it agrees only while a parameter kuna's recovered prototype types `bool` holds 0 or 1 (§5). `abi-violation`: a callee run for real changed a register the calling convention says it preserves, and the run depends on that change (§2). `timeout`: no verdict within `--fn-seconds`. |
 | `SKIPPED(reason)` | reserved for Tier S. |
 
 Exit status: 1 when a function differs, 3 when a file could not be checked, 2 for a usage
@@ -133,6 +153,7 @@ kuna-verify corpus <test.xml|dir>...  [--jobs N] [--file-seconds S] [--baseline 
 kuna-verify localize <test.xml|binary> <function> [--pass N] [--contract FILE.c] [--option NAME VALUE]...
 kuna-verify step <binary> --regs R,R.. [--flags F,F..] [--states N] [--per-form N] [--limit N] [--canonical]
 kuna-verify mutate <test.xml|dir>... | <binary> <function|0xaddr>... | --all  [--per-function N] [--jobs N] [--file-seconds S]
+kuna-verify abi-model <binary> <function>... [--decl "C DECLARATION"]... [--option NAME VALUE]...
 common: [--runs N (256)] [--seed S] [--budget OPS (200000)] [--concolic QUERIES (0)] [--call-reruns N (4)] [--json] [--trace] [--sleighpath DIR]
 ```
 
@@ -163,6 +184,11 @@ common: [--runs N (256)] [--seed S] [--budget OPS (200000)] [--concolic QUERIES 
 - **`mutate`** plants faults in kuna's side and reports how many the check catches
   (`mutation.md`). A file or function that fails to load, or a worker that fails
   to finish, gives exit status 3.
+- **`abi-model`** prints, as one JSON line per function, where kuna's calling-convention
+  model puts each parameter and the return value of the function's prototype (stated
+  with `--decl`, a `parse line` declaration), and what it says a call preserves, kills
+  and pops. `scripts/diffverify/cspec_check.py` compares it with compiled code
+  (`cspec-check.md`).
 - **`--concolic N`** adds up to `N` z3 queries per function, for inputs that take a branch
   the random runs did not. z3 only picks inputs; the verdict still comes from running both
   sides (`c5-results.md`).
@@ -183,7 +209,9 @@ common: [--runs N (256)] [--seed S] [--budget OPS (200000)] [--concolic QUERIES 
    callee inside the image runs for real when the model can run it. kuna's side then
    replays that callee's effect. A callee outside the image, or one the model cannot run,
    gets a deterministic stub: it kills the registers the convention says it kills, with
-   values derived from the run, and may change the memory it can reach.
+   values derived from the run, and may change the memory it can reach. A discarded
+   concrete attempt restores memory, registers and the execution metadata, including
+   nested stub observations and symbolic bytes. It still spends its execution budget.
 5. **Run kuna's side.** `graph.rs` interprets the compiled program from the same state,
    with the same stubs and replays. Where kuna's `varargsave` folded a variadic
    function's register-save prologue, the printed `va_list` setup stands for
@@ -202,7 +230,12 @@ common: [--runs N (256)] [--seed S] [--budget OPS (200000)] [--concolic QUERIES 
    then run again with any byte there. Differing there, or ending `UNKNOWN` there, is
    `UNKNOWN(assumed-domain)`, since the domain is kuna's claim, not the program's; a
    declared divergence there is the verdict.
-   Declared prototypes and the extensions the ABI documents keep their domain.
+   Declared prototypes and the extensions the ABI documents keep their domain. Argument
+   replay requires a recorded concrete effect in both runs. If the first value chosen
+   for omitted register bytes prevents a concrete rerun, a second run can establish
+   a difference with zero in those bytes. Replay and the main check
+   use the ABI's return width, including x87 rounding, and apply the same NaN quiet-bit
+   equivalence. A supplied return contract also checks its own storage on machine reruns.
 7. **Report.** `report.rs` prints the verdict as text or JSON.
 
 The crate is grouped by folder; the old module paths (`crate::check`, `crate::calls`,
@@ -235,7 +268,8 @@ A later tier gets a folder of its own (`symbolic/` for Tier S, `printer/` for Ti
 - **Every other change** is listed, with the `AGREES` count before and after.
 
 Rows are paired by function and occurrence, so a file whose function list changed is
-still compared. Re-record the baseline with
+still compared. New baseline files store function names and verdicts in separate fields
+under schema version 1. The reader also accepts the earlier string rows. Re-record the baseline with
 `make verify-corpus VERIFY_ARGS='--save-baseline docs/baseline-verify.json'`.
 
 ## 7. As a check on pull requests
@@ -326,6 +360,16 @@ run yet.
   known function entry fixes those, but it also stubs real pointers the image stores
   (the x86-32 `kuna-stackcookie` functions) and calls through an unrelocated import slot
   (`kuna-chkstkdarwin`); telling the two kinds of pointer apart comes first.
+- **A callee that breaks the convention only because of made-up state.** On ARM
+  firmware most `UNKNOWN(abi-violation)`s left are not callees that fail to save a
+  register. Either a length or count the harness made up makes the callee overrun its
+  own frame and the saved copies with it (`crazyflie` `vl53l0xSetVcselPulsePeriod`,
+  a `memcpy` into a one-byte buffer; `u-boot` `flash_isset`), or an RTOS context switch
+  moves the stack pointer to another thread's stack and pops that thread's registers
+  (`chibios` `__port_switch`). `UNKNOWN` claims nothing false there, but those functions
+  go unchecked. To tell them apart from a real violation, the machine would have to
+  note that a callee's own saved copy was overwritten, or that the stack pointer moved
+  to another stack, before the callee's epilogue.
 - **The caller's stack.** Memory compared at exit is everything outside the stack
   region. Above the return address lie the incoming stack arguments, which the callee
   owns and kuna may fold into variables, and then the caller's frame; a write there is
@@ -352,8 +396,9 @@ run yet.
   byte kuna lost entirely (a store to a slot it never recovered) is not compared yet:
   telling it from the outgoing argument area and saved registers, which kuna does not
   keep in memory either, needs those found from the machine side first.
-- **Symbolic proof (Tier S).** Not started: a relational symbolic engine over both
-  sides' p-code belongs in its own pull request.
+- **Symbolic proof (Tier S).** The opt-in `prove` command checks scoped integer
+  and memory observations. It can compare loops over the inputs completing
+  within a declared bound. See [whole-function validation](symbolic-memory.md).
 - **A return kuna claims narrower than the machine's register.** The return is compared
   at the width kuna claims, and bytes of the return register outside it are not taken
   as a wider return just because they vary: a 32-bit result computed in a 64-bit
@@ -395,6 +440,14 @@ run yet.
 | `c4-decbench-results.md` | slice C4 on the decbench binaries: harness defects found, every `DIFFERS` sorted by cause, the issues filed |
 | `c5-results.md` | slice C5: concolic inputs |
 | `tier-l-results.md` | Tier L: SLEIGH p-code against Unicorn, the spec errors found |
+| `cspec-check.md` | kuna's calling-convention models against compiled code, and the gaps found |
+| `function-oracle.md` | Replayable three-way function observations with Unicorn |
+| `translation-validation.md` | SMT translation validation of integer blocks |
+| `symbolic-memory.md` | Memory, whole-function and loop validation |
+| `formal-rv64.md` | Independent RV64 ALU observations from Sail |
+| `proof-certificates.md` | Checking archived symbolic refutations with Ethos |
+| `verification-evidence.md` | Structured outcomes with scope and assurance |
+| `layered-validation-results.md` | Fixture evidence, timing and memory measurements |
 | `triage.md` | how to decide whether a difference is the spec's, the emulator's, the checker's or the harness's |
 | `mutation.md` | mutation testing: what share of planted faults the check catches |
 | `record.json` | the slices' measured numbers, for scripts |

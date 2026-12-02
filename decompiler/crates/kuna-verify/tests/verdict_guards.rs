@@ -255,6 +255,7 @@ fn step_runs_one_instruction_from_the_named_registers() {
 #[test]
 fn concolic_inputs_reach_a_branch_random_runs_miss() {
     if Command::new("z3").arg("-version").output().is_err() {
+        assert!(std::env::var_os("KUNA_REQUIRE_Z3").is_none(), "KUNA_REQUIRE_Z3 is set and z3 does not run");
         return;
     }
     let text = [
@@ -427,6 +428,31 @@ ac24a00000000f29b424b00000000f29bc24c0000000488d8424e0000000488d\
     assert_eq!(labels, ["AGREES(32)", "AGREES(32)"], "{}", res.reports.iter().map(|r| r.render()).collect::<String>());
 }
 
+/// `int thunk(int a) { return target(a, 0); }` as `xor esi,esi; jmp target`:
+/// kuna recovers `a` as the low half of `RDI` and passes only that half on, so
+/// the four bytes of `RDI` the callee could still read are a suspect. (The
+/// review's AArch64 veneer case no longer narrows: kuna now passes a stated
+/// pointer whole.)
+#[test]
+fn an_argument_cut_to_part_of_its_register_is_a_suspect() {
+    let xml = "<decompilertest><binaryimage arch=\"x86:LE:64:default:gcc\"><bytechunk space=\"ram\" offset=\"0x401000\">\
+f30f1efa4885f67402893e893def1f00008d447f01c3662e0f1f840000000000f30f1efa31f6ebd80f1f840000000000f30f1efa8935c61f00000faff28d043e\
+c30f1f400066662e0f1f840000000000f30f1efa83c601ebd70f1f8000000000f30f1efabf01000000ba03000000e8adffffffbe0200000089c1e8d1ffffff01\
+c8c30f1f0066662e0f1f840000000000f30f1efabf01000000ba03000000e87dffffffbe02000000eba6</bytechunk>\
+<symbol space=\"ram\" offset=\"0x401000\" name=\"target\"/><symbol space=\"ram\" offset=\"0x401020\" name=\"thunk\"/>\
+<symbol space=\"ram\" offset=\"0x401030\" name=\"helper\"/><symbol space=\"ram\" offset=\"0x401050\" name=\"pass\"/></binaryimage><script>\
+<com>lo fu thunk</com><com>decompile</com><com>print C</com><com>quit</com></script></decompilertest>";
+    let dir = std::env::temp_dir().join(format!("kuna-verify-guards-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("narrowed-thunk.xml");
+    std::fs::write(&path, xml).unwrap();
+    let res = kuna_verify::check_datatest(&path.to_string_lossy(), &[specs()], &Options { runs: 32, ..Options::default() });
+    assert_eq!(res.error, None);
+    let r = &res.reports[0];
+    assert_eq!(r.verdict.label(), "AGREES(32)", "{}", r.render());
+    assert_eq!(r.suspects, ["call 1 to 0x401000, argument 1: kuna passes 4 bytes of RDI, whose other bytes the machine sets"], "{}", r.render());
+}
+
 /// A call the machine makes through a register and kuna prints direct
 /// (`lea rax,[rip+one]; call rax` as `one()`) has its target compared, and the
 /// machine's callee effect is replayed only for the same callee: a mutant that
@@ -594,6 +620,86 @@ fn a_system_call_that_skips_a_register_is_not_an_agreement() {
     assert!(label.contains("not the first ones in order"), "{}", r.render());
 }
 
+/// An overlap after a call whose argument must be replayed: if the
+/// replay budget leaves the argument unverified, the run cannot be called a
+/// copy-overlap divergence, because a real argument mismatch may hide before it.
+#[test]
+fn an_overlap_with_unchecked_argument_replay_is_unknown() {
+    let text = [
+        0x53, 0x55, 0x48, 0x89, 0xfb, 0x89, 0xf5,   // save the copy inputs
+        0xc7, 0x43, 0x40, 7, 0, 0, 0,               // mov dword ptr [rbx+64], 7
+        0xbf, 7, 0, 0, 0,                           // mov edi, 7
+        0xe8, 21, 0, 0, 0,                          // call callee
+        0x83, 0xe5, 7, 0x48, 0x89, 0xde,            // and ebp, 7; mov rsi, rbx
+        0x48, 0x8d, 0x7c, 0x2b, 1,                  // lea rdi, [rbx+rbp+1]
+        0xb9, 16, 0, 0, 0,                          // mov ecx, 16
+        0xf3, 0xa4, 0x5d, 0x5b, 0xc3,               // rep movsb; pop rbp; pop rbx; ret
+        0x89, 0x3d, 0, 1, 0, 0, 0xc3,               // callee: mov [rip+256], edi; ret
+    ];
+    let path = object("overlap_unchecked", &text, &[("caller", 0, 45), ("callee", 45, 7)], &[]);
+    let opts = Options { runs: 8, ..Options::default() };
+    let script = kuna_verify::session::binary_script(&path.to_string_lossy(), &["caller".to_string()], &[]);
+    let mut checked = false;
+    kuna_verify::session::drive(script, None, &[specs()], |prog, fd| {
+        let r = kuna_verify::check::check_function(prog, fd, None, &opts);
+        assert_eq!(r.verdict.label(), "DIVERGES(copy-overlap)", "{}", r.render());
+        let env = kuna_verify::state::Env::new(prog, opts.seed).unwrap();
+        let calls = kuna_verify::calls::sites(fd, &env);
+        let program = kuna_verify::program::compile(prog, fd, &calls);
+        let mutants = kuna_verify::mutate::mutants(&program, &calls);
+        let dropped = mutants
+            .iter()
+            .copied()
+            .find(|m| m.operator == kuna_verify::mutate::Operator::DropArg)
+            .expect("a mutant of the callee argument");
+        let (r, _, reached) = kuna_verify::check::check_mutant(prog, fd, &opts, dropped).unwrap();
+        assert!(reached);
+        assert_eq!(r.verdict.label(), "DIFFERS", "{}", r.render());
+        let no_replay = Options { call_reruns: 0, ..opts };
+        let (r, _, reached) = kuna_verify::check::check_mutant(prog, fd, &no_replay, dropped).unwrap();
+        assert!(reached);
+        assert!(r.verdict.label().starts_with("UNKNOWN(call-reruns"), "{}", r.render());
+        checked = true;
+    })
+    .unwrap();
+    assert!(checked);
+}
+
+/// The caller overwrites EAX after the call. When a missing argument takes
+/// the callee through an unsupported instruction, the stub still lets the
+/// caller return zero. That zero gives no evidence about the callee.
+#[test]
+fn a_register_argument_replay_that_falls_back_to_a_stub_is_unknown() {
+    use kuna_verify::mutate::Operator;
+
+    let text = [
+        0x31, 0xff,             // xor edi, edi
+        0xe8, 3, 0, 0, 0,      // call callee
+        0x31, 0xc0, 0xc3,      // xor eax, eax; ret
+        0x85, 0xff, 0x75, 1,   // callee: test edi, edi; jne unsupported
+        0xc3, 0x0f, 0x0b,      // ret; ud2
+    ];
+    let path = object("register_replay_stub", &text, &[("caller", 0, 10), ("callee", 10, 7)], &[]);
+    let script = kuna_verify::session::binary_script(&path.to_string_lossy(), &["caller".to_string()], &[]);
+    let opts = Options { runs: 8, ..Options::default() };
+    let mut checked = false;
+    kuna_verify::session::drive(script, None, &[specs()], |prog, fd| {
+        let r = kuna_verify::check::check_function(prog, fd, None, &opts);
+        assert_eq!(r.verdict, Verdict::Agrees(8), "{}", r.render());
+        let env = kuna_verify::state::Env::new(prog, opts.seed).unwrap();
+        let calls = kuna_verify::calls::sites(fd, &env);
+        let program = kuna_verify::program::compile(prog, fd, &calls);
+        let drop = kuna_verify::mutate::mutants(&program, &calls).into_iter()
+            .find(|m| m.operator == Operator::DropArg).expect("a callee register argument");
+        let (r, _, reached) = kuna_verify::check::check_mutant(prog, fd, &opts, drop).unwrap();
+        assert!(reached);
+        assert!(r.verdict.label().starts_with("UNKNOWN(callee-replay"), "{}", r.render());
+        assert!(r.verdict.label().contains("did not complete a concrete replay"), "{}", r.render());
+        checked = true;
+    }).unwrap();
+    assert!(checked);
+}
+
 /// `g(p, n)`: `p[16] = 7` (an int), `sink()`, then `rep movsb` of 16 bytes
 /// from `p` to `p + (n & 7) + 1`, an overlap kuna's `memcpy` does not define
 /// and kuna cannot see. The copy is a declared divergence, but what the run did
@@ -717,6 +823,19 @@ fn a_register_the_convention_does_not_preserve_keeps_the_callee_s_value() {
     let r = &check(&path, &["g"], &Options::default())[0];
     assert_eq!(r.verdict.label(), "DIFFERS", "{}", r.render());
     assert!(r.lines.iter().any(|l| l.contains("machine  RAX = 0x0000000000000007")), "{}", r.render());
+}
+
+/// `h` returns with `pop rcx; jmp rcx`, an indirect jump to its return
+/// address, as ARM's `ldr pc, [sp], #8` does. The machine took that jump as a
+/// branch inside the callee and ran the rest of `g` there, so `g`'s `pop rbx`
+/// looked like `h` changing RBX.
+#[test]
+fn a_callee_that_jumps_to_its_return_address_returns() {
+    let text = [0x53, 0xbb, 5, 0, 0, 0, 0xe8, 4, 0, 0, 0, 0x89, 0xd8, 0x5b, 0xc3, 0x59, 0xff, 0xe1];
+    let path = object("jmp_return", &text, &[("g", 0, 15), ("h", 15, 3)], &[]);
+    let r = &check(&path, &["g"], &Options::default())[0];
+    assert!(r.verdict.label().starts_with("AGREES"), "{}", r.render());
+    assert!(!r.render().contains("changes RBX"), "{}", r.render());
 }
 
 /// `skip`: `add rsp, 8; ret` returns past the harness's return address, to

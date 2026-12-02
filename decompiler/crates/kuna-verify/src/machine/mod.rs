@@ -11,6 +11,8 @@
 //! real, and its RETURN comes back to the caller.
 
 mod rep_copy;
+#[cfg(test)]
+mod tests;
 mod thunk;
 
 pub(crate) use rep_copy::CopyOperands;
@@ -49,6 +51,9 @@ impl PcodeEmit for Collect {
 }
 
 pub(crate) fn lift(env: &Env, addr: u64) -> Result<Rc<Insn>, Halt> {
+    if let Some(explicit) = &env.explicit {
+        explicit.check(addr, 1, b'x')?;
+    }
     if let Some(i) = env.insns.borrow().get(&addr) {
         return Ok(Rc::clone(i));
     }
@@ -60,6 +65,13 @@ pub(crate) fn lift(env: &Env, addr: u64) -> Result<Rc<Insn>, Halt> {
         .one_instruction(&mut emit, &Address::new(Rc::clone(&env.code), addr))
         .map_err(|e| Halt::Unsupported(format!("lift at {addr:#x}: {}", e.explain())))?;
     let insn = Rc::new(Insn { len: len.max(1) as u64, ops: emit.0 });
+    if let Some(explicit) = &env.explicit {
+        explicit.check(addr, insn.len, b'x')?;
+        let bytes = env.prog.read_bytes_at(&Address::new(Rc::clone(&env.code), addr), insn.len as usize);
+        if !bytes.is_some_and(|bytes| bytes.iter().copied().eq((addr..addr + insn.len).map(|at| explicit.byte(at)))) {
+            return Err(Halt::Unsupported(format!("loader bytes differ from the explicit case at {addr:#x}")));
+        }
+    }
     env.insns.borrow_mut().insert(addr, Rc::clone(&insn));
     Ok(insn)
 }
@@ -147,7 +159,7 @@ fn decodes_in(env: &Env, target: u64, mode: Option<u128>) -> bool {
 /// C5's view of one run: what expression of the inputs each written byte
 /// holds, with the byte's concrete value when it was written, so a later
 /// overwrite by code the view does not follow (a callee, a stub) drops it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Shadow {
     bytes: std::collections::HashMap<(i32, u64), (Rc<crate::concolic::Expr>, u32, u8)>,
     path: crate::concolic::Path,
@@ -314,7 +326,93 @@ struct Machine<'e, 'p, 'c> {
     shadow: Option<Shadow>,
 }
 
-impl<'e, 'p> Machine<'e, 'p, '_> {
+/// The state restored when a concrete execution is discarded. Steps spent
+/// and the remaining callee budget belong to the enclosing run.
+struct MachineCheckpoint<'e, 'p> {
+    state: State<'e, 'p>,
+    records: usize,
+    indirect: usize,
+    followed: usize,
+    events: usize,
+    convention: usize,
+    stubs: u32,
+    unverified_noreturn: bool,
+    proved_noreturn: bool,
+    guessed: bool,
+    narrowed: bool,
+    copies: Vec<(u64, u64, u32)>,
+    restoring: Vec<(u64, u64)>,
+    shadow: Option<Shadow>,
+}
+
+impl<'e, 'p> MachineCheckpoint<'e, 'p> {
+    fn new(m: &Machine<'e, 'p, '_>) -> Self {
+        Self {
+            state: m.state.clone(),
+            records: m.records.len(),
+            indirect: m.indirect.len(),
+            followed: m.followed.len(),
+            events: m.events.len(),
+            convention: m.convention.len(),
+            stubs: m.stubs,
+            unverified_noreturn: m.unverified_noreturn,
+            proved_noreturn: m.proved_noreturn,
+            guessed: m.guessed,
+            narrowed: m.narrowed,
+            copies: m.copies.clone(),
+            restoring: m.restoring.clone(),
+            shadow: m.shadow.clone(),
+        }
+    }
+
+    fn restore(self, m: &mut Machine<'e, 'p, '_>) {
+        m.state = self.state;
+        m.records.truncate(self.records);
+        m.indirect.truncate(self.indirect);
+        m.followed.truncate(self.followed);
+        m.events.truncate(self.events);
+        m.convention.truncate(self.convention);
+        m.stubs = self.stubs;
+        m.unverified_noreturn = self.unverified_noreturn;
+        m.proved_noreturn = self.proved_noreturn;
+        m.guessed = self.guessed;
+        m.narrowed = self.narrowed;
+        m.copies = self.copies;
+        m.restoring = self.restoring;
+        m.shadow = self.shadow;
+    }
+}
+
+impl<'e, 'p, 'c> Machine<'e, 'p, 'c> {
+    fn new(env: &'e Env<'p>, calls: &'c Calls, run: u32, budget: u64, with_args: Option<&'c WithArgs>, stop_before: Option<Checkpoint>) -> Self {
+        Self {
+            with_args,
+            stop_before,
+            env,
+            calls,
+            state: State::new(env, run),
+            records: Vec::new(),
+            indirect: Vec::new(),
+            followed: Vec::new(),
+            steps: 0,
+            budget,
+            callee_pool: budget,
+            in_callee: false,
+            returns: Vec::new(),
+            events: Vec::new(),
+            guessed: false,
+            narrowed: false,
+            stubs: 0,
+            unverified_noreturn: false,
+            proved_noreturn: false,
+            checking_noreturn: false,
+            copies: Vec::new(),
+            restoring: Vec::new(),
+            convention: Vec::new(),
+            shadow: env.record_path.get().then(Shadow::default),
+        }
+    }
+
     fn sp(&self) -> Storage {
         Storage::new(&self.env.register, self.env.sp.0, self.env.sp.1)
     }
@@ -353,7 +451,19 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
         for st in &self.calls.pointer_regs {
             given.push(self.state.read_storage(&st.space, st.off, st.size)?);
         }
-        let r = Record { at, target, indirect, args: args.clone(), writes: self.state.writes_at_call(&given, target.is_some_and(|t| self.env.code_mapped(t))), effect: None, frame_reads: None, live_in: None, stack_in: None };
+        let mut whole = Vec::with_capacity(site.input_storage.len());
+        for (i, a) in site.input_storage.iter().enumerate() {
+            let st = match site.args.get(i).and_then(Option::as_ref) {
+                Some(a) => (!a.callee_frame).then_some(&a.storage),
+                None => a.as_ref(),
+            };
+            let r = st.and_then(|st| self.calls.int_regs.iter().find(|r| r.covers(st) && r.size > st.size));
+            let live = self.state.live.take();
+            whole.push(r.and_then(|r| Some((r.clone(), self.state.read_storage(&r.space, r.off, r.size).ok()?))));
+            self.state.live = live;
+        }
+        let writes = self.state.writes_at_call(&given, target.is_some_and(|t| self.env.code_mapped(t)));
+        let r = Record { at, target, indirect, args: args.clone(), writes, effect: None, frame_reads: None, live_in: None, stack_in: None, whole };
         crate::calls::record(&mut self.records, r)?;
         if let Some(o) = self.with_args.filter(|o| o.call == Some(self.records.len() - 1)) {
             let register = std::rc::Rc::clone(&self.env.register);
@@ -369,12 +479,8 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
     /// Whether `target` does not return by its definition (`known_noreturn`),
     /// reading `error`'s `status` from the convention's first argument register.
     fn known_noreturn(&mut self, target: u64) -> Result<bool, Halt> {
-        let prog = self.env.prog;
-        let Some(name) = prog.function_named_at(target).or_else(|| prog.function_named_at(through_thunks(self.env, target))) else {
-            return Ok(false);
-        };
-        let plain = name.split('@').next().unwrap_or(&name).trim_start_matches('_');
-        let first = match self.calls.int_regs.first().filter(|_| matches!(plain, "error" | "error_at_line")) {
+        let kind = noreturn_name(self.env, target);
+        let first = match self.calls.int_regs.first().filter(|_| kind == crate::calls::NameNoReturn::IfStatus) {
             Some(r) => {
                 let live = self.state.live.take();
                 let v = self.state.read_storage(&r.space, r.off, r.size);
@@ -383,7 +489,7 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
             }
             None => None,
         };
-        Ok(crate::calls::known_noreturn(&name, first))
+        Ok(kind.with_status(first))
     }
 
     /// For a call kuna says does not return: `None` when the machine stops
@@ -396,32 +502,28 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
         if site.laid_out_noreturn {
             return Ok(None);
         }
-        let name = self
-            .env
-            .prog
-            .function_named_at(target)
-            .or_else(|| self.env.prog.function_named_at(through_thunks(self.env, target)))
-            .unwrap_or_default();
-        if crate::calls::known_noreturn(&name, args.first().copied()) {
+        if noreturn_name(self.env, target).with_status(args.first().copied()) {
             return Ok(None);
         }
         if self.env.code_mapped(target & !1) && !leads_out(self.env, target) && !self.in_callee {
-            let saved = self.state.clone();
-            let (records, stubs) = (self.records.len(), self.stubs);
+            let saved = MachineCheckpoint::new(self);
             self.proved_noreturn = false;
             self.checking_noreturn = true;
             let ran = self.real(at, target);
             self.checking_noreturn = false;
             let ran = ran?;
-            if let Some(e @ Exit::Return) = ran.filter(|_| self.stubs == stubs) {
+            if let Some(e @ Exit::Return) = ran.filter(|_| self.stubs == saved.stubs) {
                 return Ok(Some(e));
             }
-            self.state = saved;
-            self.records.truncate(records);
+            let proved = self.proved_noreturn;
+            saved.restore(self);
             if let Some(r) = self.records.last_mut() {
                 r.effect = None;
+                r.frame_reads = None;
+                r.live_in = None;
+                r.stack_in = None;
             }
-            if std::mem::take(&mut self.proved_noreturn) {
+            if proved {
                 return Ok(None);
             }
         }
@@ -430,6 +532,9 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
     }
 
     fn tail_call(&mut self, at: u64, target: u64, indirect: bool) -> Result<Exit, Halt> {
+        if self.stop_at_external(at, target, indirect)? {
+            return Ok(Exit::NoReturn);
+        }
         let args = self.record(at, Some(target), indirect)?;
         if self.calls.site(at).noreturn {
             return Ok(match self.stops_at(at, target, &args)? {
@@ -448,6 +553,17 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
         self.guess_if_frame(in_image, &args);
         self.stub(at, &args)?;
         Ok(Exit::Return)
+    }
+
+    fn stop_at_external(&mut self, at: u64, target: u64, indirect: bool) -> Result<bool, Halt> {
+        if !self.env.explicit.as_ref().is_some_and(|case| case.external_entries.contains_key(&target)) {
+            return Ok(false);
+        }
+        self.record(at, Some(target), indirect)?;
+        self.events.push(crate::calls::UserEvent {
+            at, name: "external-call".to_owned(), ins: Vec::new(), file: Vec::new(),
+        });
+        Ok(true)
     }
 
     /// Record a call and give it the stub's effect. `true` when it does not
@@ -572,10 +688,9 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
         if limit == 0 {
             return Ok(None);
         }
-        let saved = self.state.clone();
-        let (records, steps, budget) = (self.records.len(), self.steps, self.budget);
+        let saved = MachineCheckpoint::new(self);
+        let (steps, budget) = (self.steps, self.budget);
         let call_sp = self.sp_value()?;
-        let stubs = self.stubs;
         let back = lift(self.env, at).ok().map(|i| self.continuation(at, target, call_sp, &i));
         if outer {
             self.state.frame_reads = Some(crate::state::FrameReads::default());
@@ -584,7 +699,7 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
                 live.stack = crate::state::StackInputs::new(self.env, self.calls.site(at), call_sp);
             }
             if let Some(stack) = &live.stack {
-                if let Some(args) = self.with_args.filter(|o| o.call == records.checked_sub(1)) {
+                if let Some(args) = self.with_args.filter(|o| o.call == saved.records.checked_sub(1)) {
                     for &(off, b) in &args.stack_bytes {
                         if stack.contains(off, 1) {
                             self.state.write(&self.env.ram, call_sp + off, 1, u128::from(b))?;
@@ -623,11 +738,11 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
                 } else if matches!(exit, Exit::Return) {
                     let sp = self.env.sp;
                     let regs: Vec<(u64, u32)> = site.preserved.iter().copied().filter(|&(o, s)| o + u64::from(s) <= sp.0 || o >= sp.0 + u64::from(sp.1)).collect();
-                    self.state.restore_registers(&saved, &regs)
+                    self.state.restore_registers(&saved.state, &regs)
                 } else {
                     let mut keep = site.abi_killed.clone();
                     keep.push(self.env.sp);
-                    self.state.preserve_registers(&saved, &keep)
+                    self.state.preserve_registers(&saved.state, &keep)
                 };
                 for o in changed {
                     if !self.convention.contains(&(at, o)) {
@@ -639,14 +754,15 @@ impl<'e, 'p> Machine<'e, 'p, '_> {
                 if let Some(r) = self.records.last_mut() {
                     r.frame_reads = reads;
                     r.live_in = live;
-                    r.stack_in = stack.filter(|_| matches!(exit, Exit::Return) && self.stubs == stubs && sp == call_sp + 4);
+                    r.stack_in = stack.filter(|_| matches!(exit, Exit::Return) && self.stubs == saved.stubs && sp == call_sp + 4);
                 }
                 self.state.forget_below(sp.min(call_sp.wrapping_add(u64::from(self.env.ret_slot))));
                 Ok(Some(exit))
             }
-            _ => {
-                self.state = saved;
-                self.records.truncate(records);
+            outcome => {
+                let proved = self.checking_noreturn && self.proved_noreturn && matches!(outcome, Ok(Exit::NoReturn));
+                saved.restore(self);
+                self.proved_noreturn |= proved;
                 Ok(None)
             }
         }
@@ -697,6 +813,21 @@ fn branch(
         state.end_instruction();
     }
     Ok(())
+}
+
+/// What the name of the function `target` leads to, directly or through
+/// thunks, says about whether it returns; cached per target in `env`.
+fn noreturn_name(env: &Env, target: u64) -> crate::calls::NameNoReturn {
+    if let Some(&k) = env.noreturn_names.borrow().get(&target) {
+        return k;
+    }
+    let prog = env.prog;
+    let k = prog
+        .function_named_at(target)
+        .or_else(|| prog.function_named_at(through_thunks(env, target)))
+        .map_or(crate::calls::NameNoReturn::No, |name| crate::calls::NameNoReturn::of(&name));
+    env.noreturn_names.borrow_mut().insert(target, k);
+    k
 }
 
 /// Steps a callee run for real may take before the call falls back to a stub.
@@ -861,8 +992,11 @@ fn exec_body(m: &mut Machine, entry: u64, mode: Mode, depth: u32, back: Option<C
                 if tail(addr, target) {
                     return m.tail_call(addr, target, true);
                 }
+                if !top && back.as_ref().is_some_and(|c| returns_to(target, c.at)) {
+                    return Ok(Exit::Return);
+                }
                 if top && !env.code_mapped(target) {
-                    if env.ret_addr.is_none_or(|r| r == target) {
+                    if env.explicit.is_none() && env.ret_addr.is_none_or(|r| r == target) {
                         return Ok(Exit::Return);
                     }
                     return Err(Halt::Unsupported(format!(
@@ -944,6 +1078,9 @@ fn exec_body(m: &mut Machine, entry: u64, mode: Mode, depth: u32, back: Option<C
                     m.state.end_instruction();
                     continue;
                 }
+                if top && m.stop_at_external(addr, target, indirect)? {
+                    return Ok(Exit::NoReturn);
+                }
                 let in_image = env.code_mapped(target) && !(m.checking_noreturn && leads_out(env, target));
                 if own {
                     let args = m.record(addr, Some(target), indirect)?;
@@ -1003,7 +1140,7 @@ fn exec_body(m: &mut Machine, entry: u64, mode: Mode, depth: u32, back: Option<C
                     let k = m.events.len();
                     let file = if system { m.state.register_file_with(&crate::calls::SyscallAbi::of(env.prog).inputs) } else { m.state.register_file() };
                     m.events.push(crate::calls::UserEvent { at: addr, name, ins, file });
-                    if trap {
+                    if trap || env.explicit.is_some() {
                         return Ok(Exit::NoReturn);
                     }
                     let run = m.state.run;
@@ -1182,32 +1319,7 @@ fn run_inner<'e, 'p>(
     with_args: Option<&WithArgs>,
     stop_before: Option<Checkpoint>,
 ) -> Result<Outcome<'e, 'p>, Halt> {
-    let mut m = Machine {
-        with_args,
-        stop_before,
-        env,
-        calls,
-        state: State::new(env, run),
-        records: Vec::new(),
-        indirect: Vec::new(),
-        followed: Vec::new(),
-        steps: 0,
-        budget,
-        callee_pool: budget,
-        in_callee: false,
-        returns: Vec::new(),
-        events: Vec::new(),
-        guessed: false,
-        narrowed: false,
-        stubs: 0,
-        unverified_noreturn: false,
-        proved_noreturn: false,
-        checking_noreturn: false,
-        copies: Vec::new(),
-        restoring: Vec::new(),
-        convention: Vec::new(),
-        shadow: env.record_path.get().then(Shadow::default),
-    };
+    let mut m = Machine::new(env, calls, run, budget, with_args, stop_before);
     m.state.kill_salt = with_args.map_or(0, |o| o.kill_salt);
     m.state.kill_salt_skip = calls.output_regs.clone();
     if let Some(o) = with_args.filter(|o| o.call.is_none()) {

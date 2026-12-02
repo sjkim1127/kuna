@@ -76,6 +76,7 @@ pub struct Site {
     pub params: usize,
     /// Where the callee's prototype returns its value.
     pub output: Option<Storage>,
+    pub(crate) output_float: bool,
     /// kuna bound the call past a PLT stub or replaced it with an injection:
     /// its target comes from relocations or a fixup the machine does not run.
     pub resolved: bool,
@@ -201,6 +202,9 @@ pub struct Record {
     /// the machine's values: what kuna's call must pass there.
     pub live_in: Option<Vec<(u64, u8)>>,
     pub(crate) stack_in: Option<crate::state::StackInputs>,
+    /// The machine side's whole argument register, per argument kuna passes
+    /// in only part of one: the bytes it leaves out.
+    pub(crate) whole: Vec<Option<(Storage, u128)>>,
 }
 
 impl Site {
@@ -275,15 +279,41 @@ fn listed(plain: &str) -> bool {
 /// Whether `name` does not return by definition: a name on Ghidra's lists or
 /// this one, or `error` and `error_at_line` with a nonzero `status`.
 pub fn known_noreturn(name: &str, first_arg: Option<u128>) -> bool {
-    let bare = name.split('@').next().unwrap_or(name);
-    let plain = bare.trim_start_matches('_');
-    if KNOWN_NORETURN.iter().any(|&k| k == bare || k.trim_start_matches('_') == plain)
-        || listed(plain)
-        || kuna_decomp::kuna_noreturn_externmatch::is_known_noreturn_name(bare)
-    {
-        return true;
+    NameNoReturn::of(name).with_status(first_arg)
+}
+
+/// What a callee's name alone says about whether it returns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NameNoReturn {
+    No,
+    Always,
+    /// `error` and `error_at_line`: only with a nonzero `status`.
+    IfStatus,
+}
+
+impl NameNoReturn {
+    pub fn of(name: &str) -> Self {
+        let bare = name.split('@').next().unwrap_or(name);
+        let plain = bare.trim_start_matches('_');
+        if KNOWN_NORETURN.iter().any(|&k| k == bare || k.trim_start_matches('_') == plain)
+            || listed(plain)
+            || kuna_decomp::kuna_noreturn_externmatch::is_known_noreturn_name(bare)
+        {
+            NameNoReturn::Always
+        } else if matches!(plain, "error" | "error_at_line") {
+            NameNoReturn::IfStatus
+        } else {
+            NameNoReturn::No
+        }
     }
-    matches!(plain, "error" | "error_at_line") && first_arg.is_some_and(|s| s as u32 != 0)
+
+    pub fn with_status(self, first_arg: Option<u128>) -> bool {
+        match self {
+            NameNoReturn::Always => true,
+            NameNoReturn::IfStatus => first_arg.is_some_and(|s| s as u32 != 0),
+            NameNoReturn::No => false,
+        }
+    }
 }
 
 /// Whether only padding (instructions with no effect, or zero bytes) lies
@@ -321,8 +351,15 @@ fn no_effect(env: &Env, insn: &crate::machine::Insn) -> bool {
 /// The registers a stub for `proto` kills: those its effect list says a call
 /// kills, the call's own overrides first (what kuna proved about the callee),
 /// and its output registers, unless the call is known to leave them alone.
+/// The model's `unaffected` registers, less the link register and the program
+/// counter: a cspec may list them (ARM does), but the call itself rewrites the
+/// one and a return the other, so no caller holds a value in them.
 fn preserved(env: &Env, proto: &FuncProto) -> Vec<(u64, u32)> {
     let reg = env.register.get_index();
+    let control = |off: u64, size: u32| {
+        let name = Storage::new(&env.register, off, size).name(env.prog).to_ascii_lowercase();
+        matches!(name.as_str(), "lr" | "pc" | "ra" | "x30")
+    };
     let mut out: Vec<(u64, u32)> = proto
         .model()
         .effect_list()
@@ -332,6 +369,7 @@ fn preserved(env: &Env, proto: &FuncProto) -> Vec<(u64, u32)> {
             let a = e.get_address();
             (a.get_space()?.get_index() == reg).then(|| (a.get_offset(), e.get_size() as u32))
         })
+        .filter(|&(off, size)| !control(off, size))
         .collect();
     out.sort_unstable();
     out.dedup();
@@ -439,6 +477,7 @@ pub fn sites(fd: &Funcdata, env: &Env) -> Calls {
                     .then(|| Storage::at(&proto.get_output().get_address(), proto.get_output().get_size() as u32))
                     .flatten()
                     .or_else(|| copied_to_register(fd, env, op.get_out())),
+                output_float: proto.get_output_type().is_some_and(|t| t.get_metatype() == kuna_decomp::dtype::type_metatype::TYPE_FLOAT),
                 ret_ext: crate::abi::return_extension(env, proto),
                 input_storage,
                 cdecl_stack: x86_cdecl_stack && proto.get_model_name() == "__cdecl" && !proto.is_input_locked(),
@@ -460,6 +499,7 @@ pub fn sites(fd: &Funcdata, env: &Env) -> Calls {
         locked: false,
         params: 0,
         output: None,
+        output_float: false,
         ret_ext: None,
         input_storage: Vec::new(),
         cdecl_stack: false,

@@ -839,6 +839,14 @@ pub struct Architecture {
     /// (kuna) Reconstruct a compiler-lowered comparison cascade into a switch
     /// (C++ `recover_lowered_switch`).
     pub recover_lowered_switch: bool,
+    /// (kuna deobf) Which deobfuscation techniques run (option `deobfuscate`).
+    pub deobfuscate: crate::kuna_deobf::Selection,
+    /// (kuna deobf) Recovered bodies by entry offset (restarts re-flow); an
+    /// option that changes what a deobfuscator recovers clears it.
+    pub deobf_bodies: std::collections::BTreeMap<u64, Rc<crate::kuna_body::RecoveredBody>>,
+    /// (kuna devirtualize) The image's executable sections large enough to hold
+    /// an interpreter, computed once; detection never looks further without two.
+    pub devirt_vm_sections: Option<Vec<(u64, u64)>>,
     /// (kuna) An unread zero element right after an open stack character
     /// array is that array's terminator, and the array ends after it (option
     /// `nulterminator`).  See [`crate::p6_variables::kuna_nulterminator`].
@@ -2211,6 +2219,8 @@ pub struct Architecture {
     /// real mode.  `None` when the frontend did not supply it (then the engine
     /// keeps the `.sla`-default zero context).
     pspec_xml: Option<Vec<u8>>,
+    /// The processor spec selects the AArch64 user-op library, including in Ghidra sessions.
+    aarch64_userop_lib: bool,
     /// The pspec `<default_symbols>` outside the default code space by address,
     /// kept by [`Self::build_symbols`] for the flow's `query_call_label`: a direct
     /// call whose target carries one of these labels and no FunctionSymbol
@@ -2597,6 +2607,9 @@ impl Architecture {
             libc_names: false, // (kuna) option libcnames; reset_defaults sets the shipped default
             recover_array_stride: false,
             recover_lowered_switch: false,
+            deobfuscate: crate::kuna_deobf::Selection::Only(Vec::new()), // (kuna) option deobfuscate; reset_defaults sets the shipped default
+            deobf_bodies: std::collections::BTreeMap::new(),
+            devirt_vm_sections: None,
             nul_terminator: false,
             end_ptr_bound: true,
             cast_object: false, // (kuna) option castobject; reset_defaults sets the shipped default
@@ -2850,6 +2863,7 @@ impl Architecture {
             default_return_addr: None,
             cspec_xml: None,
             pspec_xml: None,
+            aarch64_userop_lib: false,
             pspec_symbols: std::collections::HashMap::new(),
             coretypes_xml: None,
             split_records: Vec::new(),
@@ -2953,6 +2967,7 @@ impl Architecture {
         self.stack_alias_deadstore = false; // (kuna) default: upstream byte-identical (GH-8500)
         self.recover_array_stride = true; // (kuna) DIV-3 default-on (GH-8724)
         self.recover_lowered_switch = true; // (kuna) default-on (angr port)
+        self.deobfuscate = crate::kuna_deobf::Selection::Auto; // (kuna) option deobfuscate default auto: each technique acts where it detects its obfuscation
         self.lowered_switch_linear = false; // (kuna) `loweredswitch linear` is opt-in: a linear chain also reads as a hand-written if/else-if
         self.lowered_switch_tree = false; // (kuna) `loweredswitch tree` is opt-in: the 16-case cap is the structurer's fail-safe
         self.lowered_switch_compiled = true; // (kuna) `loweredswitch auto` default: in unoptimized functions the compiled test layout decides switch vs if-chain
@@ -2984,7 +2999,7 @@ impl Architecture {
         self.cond_stmts = crate::p8_structure::kuna_condstmts::DEFAULT_CAP; // (kuna) condstmts default-on: a folded condition operand prints at most 3 statements before its test (0/675 ablation)
         self.cond_fold_chain = crate::p8_structure::kuna_fatalchain::ChainFold::Auto; // (kuna) condfold default `auto`: a chain of tests into one no-return call folds into one condition, and in an optimized function a chain into any block it alone enters
         self.cond_fold = 0; // (kuna) default-OFF opt-in (angr Phoenix MultiStatementExpression short-circuit relaxation: fold `A || B` across a sibling carrying a bounded prefix, rendered as a comma expression; OFF is byte-identical)
-        self.goto_reduce = crate::p8_structure::kuna_gotoreduce::GotoReduceMode::On; // (kuna) gotoreduce default `on`: call-free return tails and return tails with a call (angr SAILR ReturnDuplicator/ReturnDuplicatorLow; 0/675 ablation)
+        self.goto_reduce = crate::p8_structure::kuna_gotoreduce::GotoReduceMode::Auto; // (kuna) gotoreduce default `auto`: `on` (call-free return tails and return tails with a call), except an unoptimized function keeps the gotos to its labels
         self.flatten_ifelse = true; // (kuna) DIV-13 default-on (angr IfElseFlattener; 0/675 ablation)
         self.revert_cross_jumps = true; // (kuna) DIV-13 default-on (angr SAILR CrossJumpReverter; 0/675 ablation)
         self.dedup_ite_tail = true; // (kuna) DIV-13 default-on (angr structurer ITE region-dedup — merge duplicated if/else tails; 0/675 ablation)
@@ -3600,7 +3615,7 @@ impl Architecture {
         self.build_arch_handle_for_entry(None)
     }
 
-    fn build_arch_handle_for_entry(&self, entry: Option<&Address>) -> ArchHandle {
+    pub(crate) fn build_arch_handle_for_entry(&self, entry: Option<&Address>) -> ArchHandle {
         let manage = self.translate.manager_rc();
         let mut ctx = ArchContext::new_shared(manage);
         ctx.call_mechanisms = Rc::clone(&self.call_mechanisms);
@@ -3760,6 +3775,15 @@ impl Architecture {
                 self.userops.get_op_by_name(name).map(|u| (u.get_index() as kuna_base::types::uint4, width))
             })
             .collect();
+        if self.aarch64_userop_lib || self.archid.starts_with("AARCH64:") {
+            ctx.sve_cntb_userop = self.userops
+                .get_op_by_name(b"SVE_cntb")
+                .filter(|op| op.is_unspecialized())
+                .map(|op| op.get_index() as u32);
+            ctx.sve_dup_s_userop = self.userops.get_op_by_name(b"SVE_dup_s")
+                .filter(|op| op.is_unspecialized())
+                .map(|op| op.get_index() as u32);
+        }
         ctx.float_rounding_userops = crate::kuna_roundingops::USEROP_NAMES
             .iter()
             .filter_map(|nm| self.userops.get_op_by_name(nm).map(|u| u.get_index() as kuna_base::types::uint4))
@@ -5707,11 +5731,17 @@ impl Architecture {
 
         // A replacement pspec describes the entire grid, including an absent property.
         let mut section_stride = None;
+        self.aarch64_userop_lib = false;
         if let Some(properties) = find_child(&pspec, "properties") {
             for property in properties.get_children() {
-                if property.get_name() == "property"
-                    && attr_str(property, "key").as_deref() == Some("kuna.aif.sectionInstructionStride")
-                {
+                if property.get_name() != "property" {
+                    continue;
+                }
+                let key = attr_str(property, "key");
+                if key.as_deref() == Some("useropLibs") {
+                    self.aarch64_userop_lib = attr_str(property, "value").is_some_and(|libs|
+                        libs.split(',').any(|lib| lib.trim() == "aarch64"));
+                } else if key.as_deref() == Some("kuna.aif.sectionInstructionStride") {
                     let stride = attr_str(property, "value")
                         .and_then(|value| value.parse::<core::num::NonZeroU32>().ok())
                         .ok_or_else(|| KunaError::lowlevel("sectionInstructionStride requires a positive byte count"))?;

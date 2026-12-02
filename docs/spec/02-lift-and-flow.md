@@ -253,6 +253,42 @@ encoding decodes and disassembles as before, and `FCVTZS` and `FCVTZU` lift
 to the same p-code. This is a SLEIGH correctness repair, without an inference
 option.
 
+The AArch64 X-register forms of `CASP`, `CASPA`, `CASPL` and `CASPAL`
+compare the first register against the doubleword at the base address and
+the second against the doubleword at base plus eight, in both byte orders.
+On a match the replacement pair is stored in that same order. Both outcomes
+write the old words back to the expected pair. When a pair ends in XZR,
+that operand reads as zero and discards writeback.
+
+The AArch64 SVE scalar counts `CNTB`, `CNTH`, `CNTW` and `CNTD` overwrite
+the destination X register. Each element width has its own user operation
+taking the encoded predicate pattern and the decoded multiplier. The active
+vector length stays implicit in that operation. Scalar increments and
+decrements also take the previous value of the destination.
+
+Single-predicate `WHILELO` takes two unsigned W or X bounds and the
+encoded element size (log2 bytes). Its predicate user operation overwrites
+the destination. N is set when the first bound is below the limit, Z is its
+inverse, and V is clear. C is set when the active prefix does not fill the
+vector. The lift compares the unsigned distance between the bounds with
+the current lane count, obtained from `CNTB ALL` and the element size.
+Dead-code removal drops the native AArch64 byte-count query when its
+result is unused. A live count still reads the current vector length.
+
+Contiguous single-register `LD1W {Zd.S}, Pg/Z` defines the full modeled Z
+register. Both word-load user ops take the governing predicate, scalar base
+and displacement separately. `SVE_ld1w_s_vl` scales its sign-extended
+displacement by the current vector length in bytes. `SVE_ld1w_s_index`
+scales its 64-bit index by four. Both add the offset modulo 2^64 and zero
+inactive lanes. `SVE_dup_s` broadcasts one W register or WSP into all
+modeled word lanes. Its result can be discarded when overwritten.
+
+The unpredicated SVE2 `EOR3 Zdn.D, Zdn.D, Zm.D, Zk.D` reads the old
+destination and both other Z registers, even when register numbers coincide.
+It lifts to two bitwise XORs over the full Z register in the language model.
+The model gives each Z register 32 bytes. It does not vary that width with the
+hardware vector length.
+
 The AArch64 sign-extending byte and halfword loads with a `W` destination
 (`ldrsb`, `ldrsh`, `ldursb`, `ldursh`, `ldtrsb` and `ldtrsh`, in every
 addressing form) sign-extend the loaded value to 32 bits and zero bits 63:32
@@ -352,6 +388,12 @@ The non-annulled register branches (`brz`, `brlez`, `brlz`, `brnz`, `brgz`,
 that register keeps its new value without changing the branch. Annulled forms
 already tested the register first. This is a SLEIGH correctness repair,
 without an inference option.
+
+A SPARC direct `call` whose executed delay slot restores the caller's window
+or overwrites `%o7` can return through that link instead of continuing at the
+instruction after the slot. When the slot proves this case, the lift keeps
+the slot effects, the call and the return, but supplies no local continuation
+to listing or decompilation. This does not mark the callee as non-returning.
 
 PowerPC `lwarx` sets the reservation (`RESERVE`, its length and its address)
 before loading the word, as the ISA constructor does. `stwcx.` and `stdcx.`
@@ -2581,13 +2623,41 @@ the case targets.
    proof. Each selector value is then emulated in order with its LOADs
    collected; the first one that reads a byte of the map ends the table, and
    the earlier values keep their rows. A table whose first row already lies
-   in the map is left alone. The `selector_domain.S` fixture places a
-   three-row table directly before its byte map, as MSVC lays out its
-   two-stage tables; with a 70,000-entry or writable map, rows 3 to 255 were
-   read from the map and from the bytes after it, and flow left for the
-   addresses they named. Only the selector's own map ends the table: a map
-   placed before the table, another switch's map after it, or padding between
-   table and map is still read as rows.
+   in the map is left alone. When no guard bounds any upstream index, the
+   map's extent is unknown but its start is not:
+   `kuna_bytemaprows.rs (map_base)` takes the constants in the selector LOAD's
+   address (their sum, when the rest of the address is one term), and the map
+   runs up from there. A row read at or past that base is read from the map,
+   as before, unless the compiler folded the index's normalization into the
+   constant (`map - 2 + tag`, or gcc's `movzbl cls-97(%rdi)`), which puts the
+   table's last real rows past the base. So a row there ends the table only
+   when it lands outside the function's own code (between its entry and the
+   next known entry, in its section, `kuna_bytemaprows.rs (own_code)`) and
+   every byte it reads is a selector value below its own
+   (`kuna_bytemaprows.rs (map_bytes)`), as each map byte names a row already
+   kept. A real row that lands outside the function, such as a case gcc moves
+   to the function's split-off `.cold` part below its entry, holds an address
+   or an offset instead and is kept: with the destination test alone, gcc
+   -O2's `switch (cls[c - 'a'])` with an unreachable default ended at its
+   first cold case and lost the cases after it. A row that comes back below
+   the base after one past it leaves the table alone. The cut also runs after
+   a proven domain: an index whose range only its width bounds (a byte tag
+   read straight from memory) reads a shorter map's following bytes as map
+   values, and their rows lie in the map. Before this, a two-stage table whose
+   bounds check the guard analysis did not find (in the stage fixture the
+   check is repeated on both arms of two branches before the dispatch) kept
+   all 256 values of the map byte. In a 34 MB image the rows read from the map
+   named code all over it, mostly below the function where the run-on cut
+   keeps them, and the flow decoded that code for up to 90 seconds, or until
+   the budget stopped it (#1157). The `kuna-bytemap-noguard.xml` stage pins
+   the plain base, the folded base, the byte tag and a folded table with a row
+   in a split-off part. The `selector_domain.S` fixture places a three-row
+   table directly before its byte map, as MSVC lays out its two-stage tables;
+   with a 70,000-entry or writable map, rows 3 to 255 were read from the map
+   and from the bytes after it, and flow left for the addresses they named.
+   Only the selector's own map ends the table: a map placed before the table,
+   another switch's map after it, or padding between table and map is still
+   read as rows.
    **Stranded rows.** The smallest range can belong to a variable in front of
    a map: in `switch (map[mode])` one guard bounds `mode` and a second bounds
    `map[mode] - 8` to the table, and `mode`'s range is the smaller. A value of
@@ -4574,6 +4644,17 @@ traps sit behind a `w0` compare and an `x0` bit test and stay, and plain-AArch64
 bytechunks of the real check, the same compare, a `mov x30` forgery in the
 guard block and in an earlier block, an `x30` load from a non-frame address, and
 a guard that traps when the bits agree).
+
+## 2.11 Recovered bodies
+
+Before the `FlowInfo` is built, `decompile_drive.rs (generate_flow_once)` asks
+the deobfuscation plane whether the function is lifted from a recovered body
+instead of its bytes, and after the plain flow `generate_flow` asks it once
+more (chapter [10](10-deobfuscation.md), §10.1). When a body is recovered, the
+flow follower lifts its overlay through the ordinary translator calls, its
+mapped-byte checks accept overlay addresses, and the instruction bound is at
+least 4,000,000. VM devirtualization (the `devirtualize` technique of `option deobfuscate`) is the plane's first
+deobfuscator (§10.2).
 
 ## Darwin AArch64 stack probes
 
